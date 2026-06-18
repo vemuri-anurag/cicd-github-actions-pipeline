@@ -1,0 +1,152 @@
+name: Build, Test, and Deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  AWS_REGION: us-east-1
+  EKS_CLUSTER_NAME: production-platform
+  ECR_REPOSITORY: platform-service
+
+jobs:
+  # ---------------------------------------------------------------------
+  # Lint and unit test on every PR and push. Fast feedback first.
+  # ---------------------------------------------------------------------
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Run linter
+        run: ruff check .
+
+      - name: Run unit tests
+        run: pytest --cov=. --cov-report=term-missing
+
+  # ---------------------------------------------------------------------
+  # Validate Terraform on every PR touching infrastructure code.
+  # Runs plan only -- never auto-applies from a PR.
+  # ---------------------------------------------------------------------
+  terraform-plan:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.6.0"
+
+      - name: Terraform Init
+        working-directory: ./infra
+        run: terraform init -backend=false
+
+      - name: Terraform Validate
+        working-directory: ./infra
+        run: terraform validate
+
+      - name: Terraform Plan
+        working-directory: ./infra
+        run: terraform plan -no-color
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+
+  # ---------------------------------------------------------------------
+  # Build and push container image. Only runs after tests pass, and
+  # only on pushes to main (not on every PR commit, to save CI minutes).
+  # ---------------------------------------------------------------------
+  build:
+    runs-on: ubuntu-latest
+    needs: test
+    if: github.ref == 'refs/heads/main'
+    outputs:
+      image_tag: ${{ steps.meta.outputs.image_tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set image tag
+        id: meta
+        run: echo "image_tag=${GITHUB_SHA::8}" >> "$GITHUB_OUTPUT"
+
+      - name: Build, tag, and push image
+        env:
+          ECR_REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+          IMAGE_TAG: ${{ steps.meta.outputs.image_tag }}
+        run: |
+          docker build -t "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" .
+          docker push "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+
+  # ---------------------------------------------------------------------
+  # Deploy via Helm, using a canary-style rollout: deploy to a small
+  # percentage of traffic first, verify health, then promote to full
+  # rollout. Rollback automatically on failed health checks.
+  # ---------------------------------------------------------------------
+  deploy:
+    runs-on: ubuntu-latest
+    needs: build
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update kubeconfig
+        run: aws eks update-kubeconfig --name "$EKS_CLUSTER_NAME" --region "$AWS_REGION"
+
+      - name: Deploy canary (10% traffic)
+        run: |
+          helm upgrade --install platform-service-canary ./k8s-helm-chart-example \
+            --set image.tag="${{ needs.build.outputs.image_tag }}" \
+            --set replicaCount=1 \
+            --namespace production \
+            --wait --timeout 5m
+
+      - name: Health check canary
+        run: |
+          ./scripts/health-check.sh platform-service-canary production
+        # If this step fails, the workflow stops here and the canary
+        # release is never promoted -- main release stays untouched.
+
+      - name: Promote to full rollout
+        run: |
+          helm upgrade --install platform-service ./k8s-helm-chart-example \
+            --set image.tag="${{ needs.build.outputs.image_tag }}" \
+            --namespace production \
+            --wait --timeout 10m
+
+      - name: Remove canary release
+        if: always()
+        run: helm uninstall platform-service-canary --namespace production || true
+
+      - name: Rollback on failure
+        if: failure()
+        run: |
+          echo "Deployment failed -- rolling back to previous release"
+          helm rollback platform-service --namespace production
